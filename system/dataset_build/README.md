@@ -13,7 +13,8 @@ system/dataset_build/
 └── partition/                # datasets/clean/ -> datasets/manifest/ (unificación y/o partición final, lista para entrenar)
     ├── build_manifest.py     # RIDIRP+FARFUM+ROP-VL -> rop_unified_manifest.parquet
     ├── split_hvdropdb.py     # HVDROPDB.parquet + columna `split` -> datasets/manifest/HVDROPDB.parquet
-    └── group_kfold.py        # rop_unified_manifest.parquet -> agrega columnas `split`/`fold` (Group K-Fold estratificado, K=5)
+    ├── group_kfold.py        # rop_unified_manifest.parquet -> agrega columnas `split`/`fold` (Group K-Fold estratificado, K=5)
+    └── split_final.py        # rop_unified_manifest.parquet -> agrega columna `final_split` (train/val, 88/12, solo sobre split=="train") para el reentrenamiento final
 ```
 
 ```
@@ -25,11 +26,12 @@ python system/dataset_build/clean/clean_hvdropdb.py   # -> datasets/clean/HVDROP
 python system/dataset_build/partition/split_hvdropdb.py  # lee datasets/clean/HVDROPDB.parquet, agrega `split` (train/val, agrupado por image_hash) -> datasets/manifest/HVDROPDB.parquet
 python system/dataset_build/partition/build_manifest.py  # lee datasets/clean/{RIDIRP,FARFUM,ROP-VL}.parquet -> datasets/manifest/rop_unified_manifest.parquet (split/fold vacios)
 python system/dataset_build/partition/group_kfold.py     # llena split/fold de rop_unified_manifest.parquet (Group K-Fold estratificado, K=5) - SIEMPRE despues de build_manifest.py
+python system/dataset_build/partition/split_final.py      # agrega final_split (88/12) para el reentrenamiento final - SIEMPRE despues de group_kfold.py (no toca split/fold)
 ```
 
 Salida: `datasets/manifest/HVDROPDB.parquet` (pares imagen/máscara + split de Fase 1) y `datasets/manifest/rop_unified_manifest.parquet` (RIDIRP + FARFUM + ROP-VL, tareas clínicas, con `split`/`fold` ya llenos) — **pipeline completo**, ver "Resultados" abajo. Nada de esto se versiona en git (está dentro de `datasets/`, ignorado).
 
-**Orden importante:** `group_kfold.py` debe correr siempre **después** de `build_manifest.py` — este último sobrescribe `split`/`fold` con `None` en cada corrida (no los preserva), así que si se regenera el manifiesto hay que volver a correr `group_kfold.py` encima.
+**Orden importante:** `group_kfold.py` debe correr siempre **después** de `build_manifest.py` — este último sobrescribe `split`/`fold` con `None` en cada corrida (no los preserva), así que si se regenera el manifiesto hay que volver a correr `group_kfold.py` encima. `split_final.py` corre **después** de `group_kfold.py` (depende de la columna `split` ya llena) y, a diferencia de los dos anteriores, no sobrescribe nada si se vuelve a correr el pipeline completo desde `build_manifest.py` — simplemente hay que recordar correrlo de nuevo también, al final de la cadena.
 
 **`datasets/` queda con 3 capas:** `extracted/` (crudo descomprimido) → `clean/` (limpio por dataset, individual, sin unir ni particionar) → `manifest/` (unificado y/o particionado, listo para entrenar — lo único que los scripts de modelo deberían leer).
 
@@ -188,7 +190,8 @@ Se evaluaron dos opciones para los bags donde una imagen es `Laser-treated ROP` 
 | `stage` | float, nullable | 0-5; `None` = sin ground truth para esa fila (masking de la pérdida) |
 | `plus` | str, nullable | `Normal`/`Pre-Plus`/`Plus`; `None` en el 100% de ROP-VL (no tiene esta etiqueta) |
 | `ap_rop` | bool, nullable | `True`/`False`/`None` — **`None` no es lo mismo que `False`**: se enmascara (no se asume negativo) en el 100% de FARFUM (no distingue AP-ROP) y en las filas `status_post_rop` de RIDIRP (ojo ya tratado/regresado, no se puede afirmar que nunca tuvo AP-ROP). Ver docstring de `build_manifest.py` para el detalle completo. |
-| `split`, `fold` | — | **vacíos a propósito** — los llena el script de Group K-Fold clínico, todavía no escrito (pendiente #8) |
+| `split`, `fold` | — | los llena `group_kfold.py` (Group K-Fold clínico, K=5) |
+| `final_split` | str, nullable | `train`/`val` (88/12), solo para filas `split=="train"` — lo llena `split_final.py`, para el reentrenamiento final (no para los 5 folds) |
 
 **`treatment` ya no aparece aquí** (cabezal retirado del alcance, ver banner arriba) — sigue calculado en `datasets/clean/RIDIRP.parquet`/`FARFUM.parquet` por consistencia histórica, pero `build_manifest.py` lo descarta al unificar. `device_raw` (RIDIRP) también se descarta — metadata de la capa limpia individual, nunca feature de entrada.
 
@@ -279,6 +282,22 @@ Estrategia completa (llave de estratificación compuesta por paciente, dos pasad
 | Mezcla de `dataset_origen` por fold | proporcional en los 5 folds y en test (RIDIRP ~22-31, FARFUM ~10-13, ROP-VL ~153-193 pacientes) — ningún fold queda dominado por una sola fuente |
 
 Verificado: 0 `patient_id_global` repetido entre folds o entre train/test (fuga), los totales de Plus/AP-ROP/severos por fold suman exacto el total del pool (38/102/84), ninguna clase rara queda en 0 en ningún fold ni en test.
+
+## Resultados: `split_final.py`
+
+Partición adicional (train/val 88/12, solo sobre `split=="train"`) para el reentrenamiento final del modelo — ver docstring del script y `system/training/phase2_final_warmup/README.md` para el razonamiento completo de por qué existe esto aparte de los 5 folds de `group_kfold.py`. Validado corriendo el script contra el manifiesto real:
+
+| | Valor |
+|---|---|
+| Pacientes en el pool (`split=="train"`) | 945 |
+| Pacientes train (`final_split`) | 826 (87.4%) |
+| Pacientes val (`final_split`) | 119 (12.6%) |
+| `has_plus` train / val | 27 / 3 |
+| `has_ap_rop` train / val | 70 / 10 |
+
+Verificado: 0 `patient_id_global` con `final_split` inconsistente entre sus filas, 0 filas de `split=="test"` con `final_split` asignado (el test set fijo nunca participa).
+
+**Limitación conocida:** de las 19 categorías de la llave de estratificación sobre estos 945 pacientes, 3 tienen exactamente 1 paciente y 2 tienen exactamente 2 — `StratifiedGroupKFold` con `n_splits=8` no puede repartirlas de forma perfectamente proporcional (`UserWarning` real de scikit-learn, afecta a ~7 pacientes del pool). No invalida la partición, pero se documenta como limitación real, no se oculta.
 
 ## Pendientes conocidos
 
