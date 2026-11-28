@@ -59,9 +59,12 @@ def run_inference(model, loader, device) -> dict:
         with torch.autocast(device_type=device.type, enabled=(device.type == "cuda")):
             outputs = model(clinical, images, bag_mask)
 
-        stage_pred = outputs["stage_logits"].argmax(dim=1)
-        plus_pred = outputs["plus_logits"].argmax(dim=1)
-        ap_rop_prob = torch.sigmoid(outputs["ap_rop_logits"])
+        # targets/valid nunca se mueven a device (solo se usan para indexar en CPU) -
+        # las predicciones si vienen del modelo en GPU, se bajan a CPU antes de indexar
+        # con una mascara boolean de CPU (pytorch exige mismo device entre tensor e indice).
+        stage_pred = outputs["stage_logits"].argmax(dim=1).cpu()
+        plus_pred = outputs["plus_logits"].argmax(dim=1).cpu()
+        ap_rop_prob = torch.sigmoid(outputs["ap_rop_logits"]).cpu()
         ap_rop_pred = (ap_rop_prob >= 0.5).long()
 
         for name, pred, true, m in [
@@ -69,12 +72,11 @@ def run_inference(model, loader, device) -> dict:
             ("plus", plus_pred, targets["plus"], valid["plus"]),
             ("ap_rop", ap_rop_pred, targets["ap_rop"].long(), valid["ap_rop"]),
         ]:
-            m = m.to(device)
             if m.any():
-                preds[name].extend(pred[m].cpu().tolist())
-                trues[name].extend(true[m].cpu().tolist())
+                preds[name].extend(pred[m].tolist())
+                trues[name].extend(true[m].tolist())
                 if name == "ap_rop":
-                    probs_ap_rop.extend(ap_rop_prob[m].cpu().tolist())
+                    probs_ap_rop.extend(ap_rop_prob[m].tolist())
 
     return {"preds": preds, "trues": trues, "probs_ap_rop": probs_ap_rop}
 
